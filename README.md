@@ -42,33 +42,30 @@ The installer installs the **latest tagged version** by default. To install a
 specific version:
 
 ```bash
-MPV_TRANSLATE_SUBTITLES_REF=v0.3 sh -c 'curl -fsSL https://raw.githubusercontent.com/kikoninja/mpv-translate-subtitles/master/install.sh | sh'
+MPV_TRANSLATE_SUBTITLES_REF=v0.6 sh -c 'curl -fsSL https://raw.githubusercontent.com/kikoninja/mpv-translate-subtitles/master/install.sh | sh'
 ```
 
 or, from a checkout:
 
 ```bash
-./install.sh --ref v0.3
+./install.sh --ref v0.6
 ```
 
-The minimum supported version is **v0.2** (the first tag with the
-`libretranslate` backend). Older tags are rejected.
+The minimum supported version is **v0.6** (the first release shipped with
+the `mpv-translate-default.conf` defaults file). Older tags are rejected.
 
 What it does, per install:
 
-1. Copies the script into `~/.config/mpv/scripts/` (uses the script layout
-   of the chosen version: flat `.lua` for v0.2/v0.3, `scripts/translate-subtitles/`
-   for v0.4+).
+1. Copies the script into `~/.config/mpv/scripts/translate-subtitles/`.
 2. Prompts for the backend and (for LibreTranslate) the URL and API key, then
-   writes `~/.config/mpv/script-opts/translate-subtitles.conf` (named after
-   the version's script name). If that file already exists it is left untouched.
+   writes `~/.config/mpv/script-opts/translate-subtitles.conf` (generated from
+   the script's `mpv-translate-default.conf`). If that file already exists it
+   is left untouched.
 3. Adds an in-player "Translate" item to the mpv context menu
    (`~/.config/mpv/menu.conf`). If `menu.conf` is missing or empty, it is
    generated from mpv's default menu (via a throwaway headless mpv instance);
    otherwise the item is injected into the existing file. The original is
-   backed up to `menu.conf.bak` on first modification. Menu injection requires
-   v0.4+ (the `toggle-translate` binding) — older versions skip this step with
-   a warning.
+   backed up to `menu.conf.bak` on first modification.
 
 The installer never touches system directories and never runs with sudo.
 
@@ -85,15 +82,19 @@ The installer never touches system directories and never runs with sudo.
 
    The script is a directory packaged for mpv: `main.lua` is the entry point and
    the `ts_*.lua` modules next to it hold the options, state, display and
-   translation logic. You only need to copy the directory, not individual files.
-   (For v0.2/v0.3 the script is a flat `.lua` file instead — copy it directly.)
+   translation logic, and `mpv-translate-default.conf` holds the default
+   option values that both the installer and the script read. You only need to
+   copy the directory, not individual files.
 
-3. Copy the configuration file:
+3. Copy or generate the configuration file. The conf is generated from the
+   single source of truth (`scripts/translate-subtitles/mpv-translate-default.conf`), so it
+   is never committed to the repo. Run the installer's conf generator from the
+   checkout:
    ```bash
-   cp script-opts/translate-subtitles.conf ~/.config/mpv/script-opts/
+   ./install.sh --only-conf > ~/.config/mpv/script-opts/translate-subtitles.conf
    ```
-
-   If the directories don't exist, create them:
+   or download the `translate-subtitles.conf` asset attached to a GitHub
+   release. If the directories don't exist, create them:
    ```bash
    mkdir -p ~/.config/mpv/scripts
    mkdir -p ~/.config/mpv/script-opts
@@ -110,11 +111,11 @@ input_lang=en
 
 # Output language (language to translate to)
 # Use language codes like: en, es, fr, de, it, ja, zh, mk, etc.
-output_lang=id
+output_lang=de
 
 # Number of seconds to prefetch translations before subtitle appears
 # Increase if translations take too long to arrive
-prefetch_seconds=5
+prefetch_seconds=3
 
 # Keyboard shortcut to toggle translation on/off
 toggle_key=Ctrl+t
@@ -124,7 +125,7 @@ toggle_key=Ctrl+t
 # Adjusting the size with the keyboard shortcuts saves it to
 # <config-dir>/script-state/translate-subtitles.json, which overrides this value
 # on subsequent starts (delete that file to go back to the config default).
-font_size=55
+font_size=45
 
 # Amount the font size changes per increase/decrease key press
 font_size_step=5

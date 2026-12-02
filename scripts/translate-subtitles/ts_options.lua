@@ -17,21 +17,44 @@
 local msg = require 'mp.msg'
 local options = require 'mp.options'
 
+local SCRIPT_DIR = (mp.get_script_directory and mp.get_script_directory()) or ''
+
+-- The default options live in a single file shipped alongside the script
+-- module (mpv-translate-default.conf). A missing file means the script
+-- package is broken, not that the user is missing a config: fail loudly.
+local DEFAULTS_FILE = SCRIPT_DIR .. '/mpv-translate-default.conf'
+
+-- Defaults come from mpv-translate-default.conf (the repo's single source of
+-- truth), not from literals here. Numeric-ish keys are cast to numbers so
+-- mp.options casts file values the same way.
+local NUMERIC_KEYS = { prefetch_seconds = true, font_size = true, font_size_step = true }
+
+local function load_defaults()
+    local o = {}
+    local f = io.open(DEFAULTS_FILE, 'r')
+    if not f then
+        mp.fatal('translate-subtitles: mpv-translate-default.conf not found next to the script ('
+            .. DEFAULTS_FILE .. '). The script package is broken — reinstall the script.')
+        return o
+    end
+    for line in f:lines() do
+        line = line:match('^%s*(.-)%s*$')
+        if line ~= '' and not line:match('^#') then
+            local k, v = line:match('^([A-Za-z_][A-Za-z0-9_]*)=(.*)$')
+            if k then
+                if NUMERIC_KEYS[k] then
+                    v = tonumber(v)
+                end
+                o[k] = v
+            end
+        end
+    end
+    f:close()
+    return o
+end
+
 local function load_options()
-    local o = {
-        input_lang = 'auto',
-        output_lang = 'mk',
-        prefetch_seconds = 3,
-        toggle_key = 'Ctrl+t',
-        font_size = 55,
-        font_size_step = 5,
-        increase_font_size_key = 'Ctrl+up',
-        decrease_font_size_key = 'Ctrl+down',
-        curl_command = '/usr/bin/curl',
-        translation_backend = 'libretranslate',
-        libretranslate_url = 'https://libretranslate.com/translate',
-        libretranslate_api_key = '',
-    }
+    local o = load_defaults()
     options.read_options(o, 'translate-subtitles')
 
     local backend = string.lower(o.translation_backend or 'google')

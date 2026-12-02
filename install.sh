@@ -3,13 +3,15 @@
 #
 # Usage:
 #   ./install.sh                    # install latest tagged release
-#   ./install.sh --ref v0.3         # install a specific tag
+#   ./install.sh --ref v0.6         # install a specific tag
+#   ./install.sh --only-conf        # print the generated conf to stdout
 #   curl -fsSL <raw-url>/install.sh | sh
-#   MPV_TRANSLATE_SUBTITLES_REF=v0.3 sh -c 'curl -fsSL <raw-url>/install.sh | sh'
+#   MPV_TRANSLATE_SUBTITLES_REF=v0.6 sh -c 'curl -fsSL <raw-url>/install.sh | sh'
 #
 # Options:
-#   --ref <tag>        tag to install (default: latest tag; minimum: v0.2,
-#                      the first tag with the libretranslate backend)
+#   --ref <tag>        tag to install (default: latest tag; minimum: v0.6)
+#   --only-conf        only generate the config file and print it to stdout;
+#                      do not install anything
 #
 # Environment:
 #   MPV_TRANSLATE_SUBTITLES_REF     same as --ref
@@ -17,21 +19,28 @@
 #   MPV_TRANSLATE_NONINTERACTIVE=1  skip prompts (write defaults)
 #   MPV_TRANSLATE_SKIP_MENU=1       skip the in-player menu step
 #
+# Interactive installs prompt for the settings in the conf. An existing
+# conf is never blindly overwritten: each detected setting asks whether to
+# keep the current value, use the installer default, or set a new one (and
+# custom keys not in the defaults file are left untouched).
+#
 # Non-destructive: only writes to the config dir, never system dirs.
 # A menu.conf backup is kept at menu.conf.bak.
 
 set -eu
 
 REPO="kikoninja/mpv-translate-subtitles"
-MIN_SUPPORTED="v0.2"
-DEFAULT_REF="v0.4"
+MIN_SUPPORTED="v0.6"
+DEFAULT_REF="v0.6"
 
 # ---- arg parsing -----------------------------------------------------------
 REF="${MPV_TRANSLATE_SUBTITLES_REF:-}"
+ONLY_CONF=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --ref) REF="$2"; shift 2 ;;
         --ref=*) REF="${1#--ref=}"; shift ;;
+        --only-conf) ONLY_CONF=1; shift ;;
         -h|--help) grep '^#' "$0" | sed 's/^# *//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
@@ -39,17 +48,17 @@ done
 
 # ---- helpers ---------------------------------------------------------------
 die() { echo "install: error: $*" >&2; exit 1; }
-info() { echo "install: $*"; }
+info() { echo "install: $*" >&2; }
 
 semver_ge() {
-    # $1 >= $2  for tags like v0.2 or v0.2.1
+    # $1 >= $2  for tags like v0.6 or v0.6.1
     a=$(echo "$1" | sed 's/^v//'); b=$(echo "$2" | sed 's/^v//')
-    IFS=. read -r am am2 am3 <<EOF
+    IFS=. read -r am am2 am3 <<SEMVAR
 $a
-EOF
-    IFS=. read -r bm bm2 bm3 <<EOF
+SEMVAR
+    IFS=. read -r bm bm2 bm3 <<SEMVAR
 $b
-EOF
+SEMVAR
     am=${am:-0}; am2=${am2:-0}; am3=${am3:-0}
     bm=${bm:-0}; bm2=${bm2:-0}; bm3=${bm3:-0}
     [ "$am" -gt "$bm" ] && return 0
@@ -58,26 +67,32 @@ EOF
     return 1
 }
 
-# ---- resolve ref -----------------------------------------------------------
-if [ -z "$REF" ]; then
-    if command -v curl >/dev/null 2>&1; then
-        REF=$(curl -fsSL "https://api.github.com/repos/$REPO/tags?per_page=100" 2>/dev/null \
-            | grep '"name"' | sed -E 's/.*"name": *"([^"]+)".*/\1/' \
-            | sort -t. -k2 -n -k1 -n -k3 -n | tail -1) || REF=""
-    fi
-    REF="${REF:-$DEFAULT_REF}"
-fi
-
-# sort above is best-effort; enforce the floor explicitly
-semver_ge "$REF" "$MIN_SUPPORTED" || die "ref '$REF' is older than the minimum supported version ($MIN_SUPPORTED, first tag with the libretranslate backend)"
-
 # ---- resolve source tree ---------------------------------------------------
 SRC_DIR=""
+LOCAL=0
 if [ -f scripts/translate-subtitles/main.lua ]; then
     # local mode: run from a checkout
+    LOCAL=1
     SRC_DIR="$PWD"
-    info "local checkout: $SRC_DIR (not using '$REF'; the checked-out tree is installed as-is)"
-else
+    info "local checkout: $SRC_DIR (the checked-out tree is used as-is)"
+fi
+
+# ---- resolve ref (download mode only) --------------------------------------
+# In local checkout mode the ref is only used for informational messages and
+# is not verified against the minimum-supported floor.
+if [ "$LOCAL" -eq 0 ]; then
+    if [ -z "$REF" ]; then
+        if command -v curl >/dev/null 2>&1; then
+            REF=$(curl -fsSL "https://api.github.com/repos/$REPO/tags?per_page=100" 2>/dev/null \
+                | grep '"name"' | sed -E 's/.*"name": *"([^"]+)".*/\1/' \
+                | sort -t. -k2 -n -k1 -n -k3 -n | tail -1) || REF=""
+        fi
+        REF="${REF:-$DEFAULT_REF}"
+    fi
+
+    # sort above is best-effort; enforce the floor explicitly
+    semver_ge "$REF" "$MIN_SUPPORTED" || die "ref '$REF' is older than the minimum supported version ($MIN_SUPPORTED)"
+
     command -v curl >/dev/null 2>&1 || die "curl is required to download the release"
     command -v tar >/dev/null 2>&1 || die "tar is required to unpack the release"
     info "downloading $REF from $REPO"
@@ -86,53 +101,82 @@ else
         || die "failed to download tag $REF"
     tar -xzf "$SRC_DIR/pkg.tar.gz" -C "$SRC_DIR" --strip-components=1 \
         || die "failed to unpack tag $REF"
+else
+    # local checkout: keep the caller-provided ref (if any) for informational
+    # messages; default to "local"
+    REF="${REF:-local}"
 fi
 
-# ---- config dir ------------------------------------------------------------
+# ---- config generation -----------------------------------------------------
+# The conf is generated from the canonical mpv-translate-default.conf that
+# ships with the script (single source of truth for properties and defaults).
+SRC_DEFAULTS="$SRC_DIR/scripts/translate-subtitles/mpv-translate-default.conf"
+[ -f "$SRC_DEFAULTS" ] || die "defaults file missing: $SRC_DEFAULTS (is '$SRC_DIR' a complete checkout?)"
+
+conf_escape() {
+    # escape for use in a sed replacement string
+    printf '%s' "$1" | sed -e 's/[&|\\]/\\&/g'
+}
+
+get_default() {
+    # print the default value of a known key from the defaults file
+    grep -E "^$1=" "$SRC_DEFAULTS" | head -1 | cut -d= -f2-
+}
+
+key_exists() {
+    # is a key present in the defaults file? (regardless of its value)
+    grep -qE "^$1=" "$SRC_DEFAULTS"
+}
+
+# only-conf: emit the conf on stdout and stop (used by CI to attach a
+# generated conf to a release). Informational messages go to stderr so the
+# generated output on stdout stays clean.
+if [ "$ONLY_CONF" -eq 1 ]; then
+    {
+        echo "# translate-subtitles options (generated from mpv-translate-default.conf, $REF)"
+        cat "$SRC_DEFAULTS"
+    }
+    exit 0
+fi
+
+# ---- config dir --------------------------------------------------------------
 CONFIG_DIR="${MPV_TRANSLATE_SUBTITLES_CONFIG:-$HOME/.config/mpv}"
 OPTS_DIR="$CONFIG_DIR/script-opts"
 MENU_CONF="$CONFIG_DIR/menu.conf"
 mkdir -p "$OPTS_DIR"
 
-# --- resolve layout: new (dir package) vs flat (.lua) -----------------------
-SCRIPT_NAME=""
-INSTALLED_DIR=""
-FLAT=0
-if [ -d "$SRC_DIR/scripts/translate-subtitles" ]; then
-    SCRIPT_NAME="translate-subtitles"
-    INSTALLED_DIR="$CONFIG_DIR/scripts/translate-subtitles"
-elif ls "$SRC_DIR"/scripts/*.lua >/dev/null 2>&1; then
-    FLAT=1
-    SCRIPT_NAME=$(basename "$SRC_DIR"/scripts/*.lua .lua)
-    INSTALLED_DIR="$CONFIG_DIR/scripts/$SCRIPT_NAME.lua"
-else
-    die "no scripts found under $SRC_DIR/scripts"
-fi
-
+# ---- install scripts ------------------------------------------------------
+INSTALLED_DIR="$CONFIG_DIR/scripts/translate-subtitles"
 info "installing scripts to $INSTALLED_DIR"
-if [ "$FLAT" -eq 1 ]; then
-    mkdir -p "$CONFIG_DIR/scripts"
-    cp "$SRC_DIR"/scripts/*.lua "$INSTALLED_DIR"
-else
-    mkdir -p "$INSTALLED_DIR"
-    cp -r "$SRC_DIR/scripts/translate-subtitles/." "$INSTALLED_DIR/"
-fi
+mkdir -p "$INSTALLED_DIR"
+cp -r "$SRC_DIR/scripts/translate-subtitles/." "$INSTALLED_DIR/"
 
-# --- config name follows the script name (older versions used a different one) --
-CONF="$OPTS_DIR/$SCRIPT_NAME.conf"
-HAS_FONT=0
-if grep -r -q 'font_size' "$CONFIG_DIR/scripts/" 2>/dev/null; then
-    HAS_FONT=1
-fi
-MENU_SUPPORTED=0
-if grep -r -q "'toggle-translate'" "$CONFIG_DIR/scripts/" 2>/dev/null; then
-    MENU_SUPPORTED=1
-fi
+CONF="$OPTS_DIR/translate-subtitles.conf"
 
-# ---- interactive prompts ---------------------------------------------------
-# Prompts go to /dev/tty (when available) so they still work when the script
-# itself was piped in via curl | sh. Otherwise (no controlling terminal, or
-# MPV_TRANSLATE_NONINTERACTIVE=1) the prompts are skipped and defaults are used.
+# ---- interactive prompts / conf writing ------------------------------------
+# The conf is a user-owned file: it is never blindly overwritten.
+# - Non-interactive: write defaults only for a fresh conf; existing conf kept.
+# - Interactive: prompt for every detected setting. For an existing conf each
+#   detected setting offers 1) keep current (default) 2) use installer
+#   default 3) set new value. For a fresh conf, Enter accepts the default.
+# Values are collected on disk to avoid eval; changed lines are then updated
+# in place with sed so unrelated comments/key order are preserved.
+
+get_current() {
+    grep -E "^$1=" "$CONF" 2>/dev/null | head -1 | cut -d= -f2-
+}
+
+VALUES=$(mktemp)
+: > "$VALUES"
+
+get_collected() { grep -E "^$1=" "$VALUES" | head -1 | cut -d= -f2-; }
+
+set_collected() {
+    # $1 ass: key, $2: value
+    awk -v k="$1" 'index($0, k "=") != 1' "$VALUES" > "$VALUES.tmp" && cat "$VALUES.tmp" > "$VALUES" && rm "$VALUES.tmp"
+    printf '%s=%s\n' "$1" "$2" >> "$VALUES"
+}
+
 INTERACTIVE=0
 TTY=
 
@@ -141,63 +185,158 @@ if [ -z "${MPV_TRANSLATE_NONINTERACTIVE:-}" ] && [ -r /dev/tty ] 2>/dev/null; th
     TTY=/dev/tty
 fi
 
-BACKEND="libretranslate"
-LT_URL="https://libretranslate.com/translate"
-LT_KEY=""
-
 if [ "$INTERACTIVE" -eq 1 ]; then
     {
         echo
-        echo "Install options (press Enter to accept the default):"
-        echo "  1) google"
-        echo "  2) libretranslate"
-        printf 'Backend [2]: '
+        if [ -f "$CONF" ]; then
+            echo "Existing config found: $CONF"
+            echo "For each setting choose:"
+            echo "  1) keep current value (default)"
+            echo "  2) use installer default"
+            echo "  3) set a new value"
+        else
+            echo "Install options (press Enter to accept the default):"
+        fi
     } > "$TTY"
-    read -r ans < "$TTY" || ans=""
-    case "$ans" in
-        1|google|Google|GOOGLE) BACKEND="google" ;;
-        2|libretranslate|LibreTranslate|LIBRETRANSLATE|"") BACKEND="libretranslate" ;;
-        *) echo "unknown choice '$ans'; using libretranslate" > "$TTY"; BACKEND="libretranslate" ;;
-    esac
-    if [ "$BACKEND" = "libretranslate" ]; then
-        printf 'LibreTranslate URL [%s]: ' "$LT_URL" > "$TTY"
-        read -r ans < "$TTY" || ans=""
-        [ -n "$ans" ] && LT_URL="$ans"
-        printf 'LibreTranslate API key [empty = anonymous]: ' > "$TTY"
-        read -r ans < "$TTY" || ans=""
-        LT_KEY="$ans"
+
+    if [ -f "$CONF" ]; then
+        # prompt for the settings detected in the existing conf
+        EXISTING_KEYS=$(awk 'NF && $1 !~ /^#/ { k = $1; sub(/=.*/, "", k); print k }' "$CONF" | sort -u)
+        for k in $EXISTING_KEYS; do
+            # only prompt about known options; leave unknown/custom keys alone
+            key_exists "$k" || continue
+            dflt=$(get_default "$k")
+            cur=$(get_current "$k")
+            # if the current value already equals the installer default,
+            # there is nothing to choose — keep silently
+            if [ "$cur" = "$dflt" ]; then
+                set_collected "$k" "$cur"
+                info "'$k' already matches the default; keeping it"
+                continue
+            fi
+            {
+                echo
+                echo "$k: current='$cur'  default='$dflt'"
+                printf 'Choice [1]: '
+            } > "$TTY"
+            read -r ans < "$TTY" || ans=""
+            case "$ans" in
+                1|"") new="$cur" ;;
+                2) new="$dflt" ;;
+                3)
+                    printf 'New value for %s: ' "$k" > "$TTY"
+                    read -r new < "$TTY" || new=""
+                    new="${new:-$cur}"
+                    ;;
+                *)
+                    echo "unknown choice '$ans'; keeping current" > "$TTY"
+                    new="$cur"
+                    ;;
+            esac
+            set_collected "$k" "$new"
+        done
+    else
+        # fresh conf: prompt for every known setting
+        KNOWN_KEYS=$(awk -F= 'NF && $1 !~ /^#/ { print $1 }' "$SRC_DEFAULTS")
+        for k in $KNOWN_KEYS; do
+            dflt=$(get_default "$k")
+            printf '%s [default: %s]: ' "$k" "$dflt" > "$TTY"
+            read -r new < "$TTY" || new=""
+            new="${new:-$dflt}"
+            set_collected "$k" "$new"
+        done
     fi
 fi
 
-# ---- write the config file ---------------------------------------------------
+# apply the collected values to the conf
 if [ -f "$CONF" ]; then
-    info "config $CONF already exists — leaving it untouched"
+    CHANGED=0
+    EXISTING_KEYS=$(awk 'NF && $1 !~ /^#/ { k = $1; sub(/=.*/, "", k); print k }' "$CONF" | sort -u)
+    for k in $EXISTING_KEYS; do
+        key_exists "$k" || continue
+        new=$(get_collected "$k")
+        cur=$(get_current "$k")
+        # non-interactive mode: never touch an existing conf
+        if [ "$INTERACTIVE" -ne 1 ]; then
+            new="$cur"
+        fi
+        if [ "$new" != "$cur" ]; then
+            sed -i -e "s|^$k=.*|$k=$(conf_escape "$new")|" "$CONF"
+            CHANGED=1
+        fi
+    done
+    # Offer to append defaults for any new options detected in the defaults
+    # file that the user's conf lacks. Prompt once, default yes.
+    if [ "$INTERACTIVE" -eq 1 ]; then
+        EXIST_LIST=$(mktemp)
+        MISSING_LIST=$(mktemp)
+        : > "$EXIST_LIST"
+        : > "$MISSING_LIST"
+        for k in $EXISTING_KEYS; do
+            key_exists "$k" && echo "$k" >> "$EXIST_LIST"
+        done
+        for k in $(awk -F= 'NF && $1 !~ /^#/ { print $1 }' "$SRC_DEFAULTS"); do
+            grep -qxF "$k" "$EXIST_LIST" || echo "$k" >> "$MISSING_LIST"
+        done
+        if [ -s "$MISSING_LIST" ]; then
+            {
+                echo
+                echo "New options in defaults not in your conf:"
+                sed 's/^/  /' "$MISSING_LIST"
+                printf 'Add them? [Y/n]: '
+            } > "$TTY"
+            read -r ans < "$TTY" || ans=""
+            case "$ans" in
+                n|N|no|No|NO) : ;;
+                *)
+                    # emit the comment block + key line for each missing key
+                    awk '
+                        NR==FNR { miss[$1]=1; next }
+                        /^#/ { buf = buf $0 "\n"; next }
+                        NF {
+                            k = $1; sub(/=.*/, "", k)
+                            if (miss[k]) print buf $0
+                            buf = ""
+                            next
+                        }
+                        { buf = "" }
+                    ' "$MISSING_LIST" "$SRC_DEFAULTS" >> "$CONF" && info "added new option(s) to $CONF"
+                    ;;
+            esac
+        fi
+        rm -f "$EXIST_LIST" "$MISSING_LIST"
+    fi
+    if [ "$CHANGED" -eq 1 ]; then
+        info "updated $CONF"
+    else
+        info "config $CONF already exists — leaving it untouched"
+    fi
 else
     info "writing $CONF"
     {
-    echo "# translate-subtitles options (generated by install.sh from $REF)"
-    echo "input_lang=en"
-    echo "output_lang=id"
-    echo "prefetch_seconds=5"
-    echo "toggle_key=Ctrl+t"
-    echo "curl_command=/usr/bin/curl"
-    if [ "$HAS_FONT" -eq 1 ]; then
-        echo "font_size=55"
-        echo "font_size_step=5"
-        echo "increase_font_size_key=Ctrl+up"
-        echo "decrease_font_size_key=Ctrl+down"
-    fi
-    echo ""
-    echo "# Which translation backend: \"google\" or \"libretranslate\""
-    echo "translation_backend=$BACKEND"
-    echo ""
-    echo "# LibreTranslate endpoint (only used with translation_backend=libretranslate)"
-    echo "libretranslate_url=$LT_URL"
-    echo ""
-    echo "# Optional LibreTranslate API key. Empty = anonymous usage."
-    echo "libretranslate_api_key=$LT_KEY"
+        echo "# translate-subtitles options (generated by install.sh from $REF)"
+        # emit the defaults file with any changed values replaced by the
+        # collected (or current, non-interactive) values
+        KNOWN_KEYS=$(awk -F= 'NF && $1 !~ /^#/ { print $1 }' "$SRC_DEFAULTS")
+        NEW_CONF=$(mktemp)
+        cp "$SRC_DEFAULTS" "$NEW_CONF"
+        for k in $KNOWN_KEYS; do
+            if [ "$INTERACTIVE" -eq 1 ]; then
+                new=$(get_collected "$k")
+            else
+                new=$(get_default "$k")
+            fi
+            # skip keys that didn't change (sed would be a no-op)
+            dflt=$(get_default "$k")
+            if [ "$new" != "$dflt" ]; then
+                sed -i -e "s|^$k=.*|$k=$(conf_escape "$new")|" "$NEW_CONF"
+            fi
+        done
+        cat "$NEW_CONF"
+        rm "$NEW_CONF"
     } > "$CONF"
 fi
+rm -f "$VALUES"
 
 # ---- menu step --------------------------------------------------------------
 MENU_HELP="add to $MENU_CONF:
@@ -206,9 +345,6 @@ MENU_HELP="add to $MENU_CONF:
 
 if [ -n "${MPV_TRANSLATE_SKIP_MENU:-}" ]; then
     info "skipping menu step (MPV_TRANSLATE_SKIP_MENU=1)"
-elif [ "$MENU_SUPPORTED" -eq 0 ]; then
-    info "installed version exposes no 'toggle-translate' binding — skipping the context-menu step."
-    info "(the in-player menu item requires v0.4+)"
 elif ! command -v mpv >/dev/null 2>&1; then
     info "mpv not found on PATH — skipping menu step. To add the menu item manually:"
     echo "  $MENU_HELP"

@@ -1,0 +1,24 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate translate-subtitles.conf from defaults
+        run: ./install.sh --ref "$(git describe --tags --abbrev=0)" --only-conf > translate-subtitles.conf
+
+      - name: Create GitHub release with generated conf
+        uses: softprops/action-gh-release@v2
+        with:
+          files: translate-subtitles.conf
+          generate_release_notes: true
